@@ -9,6 +9,7 @@
   python yasno.py all       усі черги
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -28,6 +29,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 os.system("")  # вмикає кольори в консолі Windows
 
+VERSION = "18.12-d"  # видно внизу картки: так зрозуміло, яка версія файлу запущена
 URL = ("https://app.yasno.ua/api/blackout-service/public/shutdowns/"
        "regions/25/dsos/902/planned-outages")  # 25 = Київ, 902 = ДТЕК
 STATUS = {
@@ -131,7 +133,7 @@ def setup():
                 digits = re.match(r"\d*", house).group()
                 similar = [v for v in found.values() if norm(v).startswith(digits)] or list(found.values())
                 print("Такого будинку немає. Є: " + ", ".join(sorted(similar, key=norm)[:40]))
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, EOFError) as e:
         print(f"Не вдалося: {e}")
         return {}
 
@@ -149,6 +151,8 @@ def resolve_group(cfg):
             if house_id is None:
                 raise ValueError(f"будинок {cfg['house']} не знайдено")
         g = addr_api("group", streetId=cfg["street_id"], houseId=house_id)
+        if g.get("group") is None or g.get("subgroup") is None:
+            raise ValueError("YASNO не повернув чергу для цього будинку")
         group = f"{g['group']}.{g['subgroup']}"
     except (OSError, ValueError, KeyError, TypeError) as e:
         return cache.get("group"), f"{YELLOW}(без оновлення: {e}){END}"
@@ -199,8 +203,31 @@ def outages(day):
     return result
 
 
+def day_date(day):
+    """Дата дня з відповіді API (у київському часі), або None."""
+    raw = day.get("date") or ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None and KYIV is not None:
+            dt = dt.astimezone(KYIV)
+        return dt.date()
+    except ValueError:
+        return None
+
+
+def day_of(info, date, key=None):
+    """День за справжньою датою, а не за ключем today/tomorrow.
+    Близько 00:00 YASNO ще може віддавати вчорашнє як today, а сьогоднішнє як tomorrow."""
+    for k in ("today", "tomorrow"):
+        day = info.get(k) or {}
+        if day_date(day) == date:
+            return day
+    day = info.get(key) or {}  # день без поля date (напр. екстрені) — за ключем
+    return day if key and day and day_date(day) is None else {}
+
+
 def known(day, date):
-    return (day.get("date", "")[:10] == date.isoformat()
+    return (day_date(day) == date
             and day.get("status") in ("ScheduleApplies", "NoOutages"))
 
 
@@ -217,8 +244,26 @@ def pad(s, w):
     return s + " " * max(0, w - vlen(s))
 
 
+def clip(s, w):
+    """Обрізає рядок до w видимих символів, не ламаючи ANSI-коди."""
+    if vlen(s) <= w:
+        return s
+    out, n, i = [], 0, 0
+    while i < len(s) and n < w - 1:
+        m = re.match(r"\033\[[0-9;]*m", s[i:])
+        if m:
+            out.append(m.group())
+            i += m.end()
+        else:
+            out.append(s[i])
+            n += 1
+            i += 1
+    return "".join(out) + "…" + END
+
+
 def card(title, lines, width):
     inner = width - 4
+    lines = [clip(l, inner) for l in lines]
     head = f"╭─ {title} " if title else "╭"
     top = f"{FRAME}{head}{'─' * (width - vlen(head) - 1)}╮{END}"
     body = [f"{FRAME}│{END} {pad(l, inner)} {FRAME}│{END}" for l in lines]
@@ -227,10 +272,11 @@ def card(title, lines, width):
 
 def status(info, now):
     """(тон, заголовок, рядки пояснення)."""
-    today, tomorrow = info.get("today", {}), info.get("tomorrow", {})
     date, minute = now.date(), now.hour * 60 + now.minute
+    today = day_of(info, date, "today")
+    tomorrow = day_of(info, date + timedelta(days=1), "tomorrow")
     if today.get("status") == "EmergencyShutdowns":
-        return "off", "⚠ ЕКСТРЕНІ ВІДКЛЮЧЕННЯ", ["Світло вимикають поза графіком."]
+        return "off", "! ЕКСТРЕНІ ВІДКЛЮЧЕННЯ", ["Світло вимикають поза графіком."]
     if not known(today, date):
         return "warn", "? ГРАФІКА ЩЕ НЕМАЄ", ["На сьогодні його ще не опублікували."]
     off = outages(today)
@@ -249,6 +295,8 @@ def status(info, now):
         tone, word, verb = "on", "● СВІТЛО Є", "Вимкнуть"
         end = next((x for x, _ in off if x > minute), None)
     if end is None or end >= horizon:
+        if tone == "off" and horizon == 1440:
+            return tone, word, ["Світла немає до кінця доби.", "Графік на завтра ще не опубліковано."]
         if horizon == 1440:
             return tone, word, ["До кінця доби змін немає.", "Графік на завтра ще не опубліковано."]
         return tone, word, ["Змін у відомому графіку", "немає."]
@@ -287,22 +335,37 @@ def mode_line(day):
     if st == "NoOutages":
         return f"{GREEN}✓ відключень не заплановано{END}"
     if st == "EmergencyShutdowns":
-        return f"{RED}{BOLD}⚠ ЕКСТРЕНІ відключення — графіки не діють{END}"
+        return f"{RED}{BOLD}! ЕКСТРЕНІ відключення — графіки не діють{END}"
     if st == "WaitingForSchedule":
         return f"{YELLOW}… графіка ще немає{END}"
     return f"{GRAY}режим невідомий{END}"
 
 
-def show(data, group, note="", place=""):
-    now = datetime.now(KYIV)
+def placeholder(st):
+    """Заглушка для дня без графіка: один рядок з відступами зверху й знизу."""
+    if st == "EmergencyShutdowns":
+        text = f"{RED}●{END} {RED}{BOLD}екстрені відключення · графік не діє{END}"
+    elif st == "WaitingForSchedule":
+        text = f"{YELLOW}●{END} {YELLOW}очікуємо графік від YASNO{END}"
+    else:
+        text = f"{GRAY}● даних ще немає{END}"
+    return ["", text, ""]
+
+
+def group_key(g):
+    return [int(x) if x.isdigit() else 10**6 for x in g.split(".")], g
+
+
+def show(data, group, note="", place="", now=None):
+    now = now or datetime.now(KYIV)
     W = 62
     if group and group not in data:
         print(f"Черги {group} немає. Є: {', '.join(data)}")
         return
     if not group:
         lines = []
-        for g in sorted(data, key=lambda g: [int(x) for x in g.split(".")]):
-            today = data[g].get("today", {})
+        for g in sorted(data, key=group_key):
+            today = day_of(data[g], now.date(), "today")
             t = ", ".join(f"{hhmm(x)}–{hhmm(y)}" for x, y in outages(today))
             lines.append(f"{CREAM}{g:<6}{END}{(t or 'без відключень') if known(today, now.date()) else 'невідомо'}")
         print("\n".join(card("УСІ ЧЕРГИ · сьогодні", lines, W)))
@@ -311,19 +374,19 @@ def show(data, group, note="", place=""):
     info = data[group]
     tone, word, sub = status(info, now)
 
-    lines = ["", f"{BOLD}{TONE[tone]}{word}{END}", "", *sub, "", mode_line(info.get("today", {})), f"{GRAY}черга {group}{' · ' + place if place else ''}{END}" + (f"  {note}" if note else "")]
+    lines = ["", f"{BOLD}{TONE[tone]}{word}{END}", "", *sub, "", mode_line(day_of(info, now.date(), "today")), f"{GRAY}черга {group}{' · ' + place if place else ''}{END}" + (f"  {note}" if note else "")]
     print()
     print("\n".join(card(f"ЗАРАЗ {now:%H:%M}", lines, W)))
 
     for key, title, shift in (("today", "СЬОГОДНІ", 0), ("tomorrow", "ЗАВТРА", 1)):
-        day, date = info.get(key, {}), now.date() + timedelta(days=shift)
+        date = now.date() + timedelta(days=shift)
+        day = day_of(info, date, key)
         if known(day, date):
             lines = segments(day, now.hour * 60 + now.minute if shift == 0 else None)
         else:
-            text = STATUS.get(day.get("status", ""), "даних ще немає")
-            lines = [f"{YELLOW}{text}{END}"]
+            lines = placeholder(day.get("status", ""))
         print("\n".join(card(f"{title} {date:%d.%m}", lines, W)))
-    print(f"{GRAY}  дані YASNO · ▶ зараз · блок = 2 год{END}\n")
+    print(f"{GRAY}  дані YASNO · ▶ зараз · блок = 2 год · {VERSION}{END}\n")
 
 
 def main():
@@ -333,6 +396,8 @@ def main():
     p.add_argument("--once", action="store_true", help="показати один раз і вийти, без автооновлення")
     p.add_argument("--setup", action="store_true", help="змінити адресу")
     args = p.parse_args()
+    if args.group and args.group.lower() == "all":
+        args.group = "all"
 
     cfg = {}
     if args.group is None:
@@ -349,15 +414,18 @@ def main():
                 group, note = resolve_group(cfg)
                 place = f"{cfg['street']} {cfg['house']}"
                 if group is None:
-                    raise ValueError("не вдалося визначити чергу: " + note)
+                    raise ValueError("не вдалося визначити чергу: " + strip(note))
             else:
                 group = args.group
             if not args.once:
                 print("\033[2J\033[H", end="")
-            show(data, None if group == "all" else group, note, place)
+            if group != "all" and group not in data and args.group is not None:
+                sys.exit(f"Черги {group} немає. Є: {', '.join(data)}")  # ручна черга невалідна — виходимо
+            now = datetime.now(KYIV)  # один момент часу для всього виводу
+            show(data, None if group == "all" else group, note, place, now)
             if not args.once:
-                print(f"{GRAY}  оновлено {datetime.now(KYIV):%H:%M} · наступне через {max(args.watch, 1)} хв · Ctrl+C — вихід{END}")
-        except (OSError, ValueError, KeyError) as e:
+                print(f"{GRAY}  оновлено {now:%H:%M} · наступне через {max(args.watch, 1)} хв · Ctrl+C — вихід{END}")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as e:
             print(f"Не вдалося отримати графік: {e}")
         if args.once:
             break
